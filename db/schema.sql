@@ -1,0 +1,513 @@
+-- =====================================================================
+--  «Северный Урал» — схема БД
+--  3НФ, FK (CASCADE / SET NULL / RESTRICT), CHECK, UNIQUE, ENUM,
+--  индексы, мягкое удаление (deleted_at), триггеры допустимых переходов.
+-- =====================================================================
+CREATE DATABASE IF NOT EXISTS sever_ural CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+USE sever_ural;
+
+SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS route_point, tour_photo, guide_photo, import_mapping, schema_migration, api_request_log, api_cache, api_source, app_setting, saved_filter, audit_log,
+  notification_setting, notification, import_job, guest_guide_view, guest_tour_view, guest, review,
+  booking, tour_equipment, tour, equipment, equipment_category, route_river, river, route, tourist,
+  guide, qualification, login_attempt, user_session, backup_code, app_user;
+SET FOREIGN_KEY_CHECKS = 1;
+
+-- ---------------------------------------------------------------- Пользователи и безопасность
+CREATE TABLE app_user (
+  id                   INT AUTO_INCREMENT PRIMARY KEY,
+  login                VARCHAR(50)  NOT NULL,
+  password_hash        VARCHAR(100) NOT NULL COMMENT 'bcrypt',
+  role                 ENUM('tourist','guide','admin') NOT NULL COMMENT 'tourist=турист, guide=гид, admin=администратор',
+  first_name           VARCHAR(100) NOT NULL,
+  last_name            VARCHAR(100) NOT NULL,
+  email                VARCHAR(100) NOT NULL,
+  phone                VARCHAR(20)  NULL,
+  is_blocked           TINYINT(1)   NOT NULL DEFAULT 0,
+  failed_attempts      SMALLINT     NOT NULL DEFAULT 0,
+  locked_until         DATETIME     NULL,
+  totp_secret          VARCHAR(255) NULL COMMENT 'секрет TOTP, зашифрован Fernet',
+  totp_enabled         TINYINT(1)   NOT NULL DEFAULT 0,
+  must_change_password TINYINT(1)   NOT NULL DEFAULT 0,
+  language             ENUM('ru','en') NOT NULL DEFAULT 'ru',
+  last_login_at        DATETIME     NULL,
+  created_at           DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at           DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  deleted_at           DATETIME     NULL,
+  CONSTRAINT uq_user_login UNIQUE (login),
+  CONSTRAINT uq_user_email UNIQUE (email),
+  CONSTRAINT ck_user_login CHECK (CHAR_LENGTH(login) >= 3),
+  CONSTRAINT ck_user_email CHECK (email LIKE '%@%'),
+  CONSTRAINT ck_user_attempts CHECK (failed_attempts >= 0),
+  INDEX ix_user_role (role),
+  INDEX ix_user_deleted (deleted_at),
+  INDEX ix_user_name (last_name, first_name)
+) ENGINE=InnoDB COMMENT='Учётные записи (все роли)';
+
+CREATE TABLE backup_code (
+  id        INT AUTO_INCREMENT PRIMARY KEY,
+  user_id   INT NOT NULL,
+  code_hash VARCHAR(100) NOT NULL,
+  used_at   DATETIME NULL,
+  CONSTRAINT fk_backup_user FOREIGN KEY (user_id) REFERENCES app_user(id) ON DELETE CASCADE,
+  INDEX ix_backup_user (user_id)
+) ENGINE=InnoDB COMMENT='Резервные коды 2FA (хранятся только хэши)';
+
+CREATE TABLE user_session (
+  id           INT AUTO_INCREMENT PRIMARY KEY,
+  user_id      INT NOT NULL,
+  token_hash   CHAR(64) NOT NULL,
+  client_info  VARCHAR(200) NULL,
+  second_factor_ok TINYINT(1) NOT NULL DEFAULT 0,
+  created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  expires_at   DATETIME NOT NULL,
+  revoked_at   DATETIME NULL,
+  CONSTRAINT fk_session_user FOREIGN KEY (user_id) REFERENCES app_user(id) ON DELETE CASCADE,
+  CONSTRAINT uq_session_token UNIQUE (token_hash),
+  INDEX ix_session_user (user_id, revoked_at)
+) ENGINE=InnoDB COMMENT='Сессии пользователей';
+
+CREATE TABLE login_attempt (
+  id           BIGINT AUTO_INCREMENT PRIMARY KEY,
+  login        VARCHAR(50) NOT NULL,
+  success      TINYINT(1) NOT NULL,
+  client_info  VARCHAR(200) NULL,
+  attempted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX ix_attempt_login (login, attempted_at)
+) ENGINE=InnoDB COMMENT='Попытки входа (ограничение перебора)';
+
+-- ---------------------------------------------------------------- Справочники
+CREATE TABLE qualification (
+  id   INT AUTO_INCREMENT PRIMARY KEY,
+  name VARCHAR(100) NOT NULL,
+  CONSTRAINT uq_qualification UNIQUE (name)
+) ENGINE=InnoDB COMMENT='Справочник квалификаций гидов';
+
+CREATE TABLE equipment_category (
+  id   INT AUTO_INCREMENT PRIMARY KEY,
+  name VARCHAR(100) NOT NULL,
+  CONSTRAINT uq_equipment_category UNIQUE (name)
+) ENGINE=InnoDB COMMENT='Справочник категорий снаряжения';
+
+CREATE TABLE river (
+  id           INT AUTO_INCREMENT PRIMARY KEY,
+  name         VARCHAR(100) NOT NULL,
+  length_km    DECIMAL(7,2) NOT NULL,
+  hydropost_code VARCHAR(30) NULL COMMENT 'код гидропоста для API уровней воды',
+  deleted_at   DATETIME NULL,
+  CONSTRAINT uq_river_name UNIQUE (name),
+  CONSTRAINT ck_river_length CHECK (length_km > 0)
+) ENGINE=InnoDB COMMENT='Справочник рек';
+
+-- ---------------------------------------------------------------- Профили
+CREATE TABLE guide (
+  id               INT AUTO_INCREMENT PRIMARY KEY,
+  user_id          INT NOT NULL,
+  qualification_id INT NOT NULL,
+  rating           DECIMAL(3,2) NOT NULL DEFAULT 0,
+  status           ENUM('Активен','Неактивен') NOT NULL DEFAULT 'Активен',
+  deleted_at       DATETIME NULL,
+  CONSTRAINT uq_guide_user UNIQUE (user_id),
+  CONSTRAINT fk_guide_user FOREIGN KEY (user_id) REFERENCES app_user(id) ON DELETE CASCADE,
+  CONSTRAINT fk_guide_qual FOREIGN KEY (qualification_id) REFERENCES qualification(id) ON DELETE RESTRICT,
+  CONSTRAINT ck_guide_rating CHECK (rating BETWEEN 0 AND 5),
+  INDEX ix_guide_qual (qualification_id),
+  INDEX ix_guide_status (status),
+  INDEX ix_guide_rating (rating)
+) ENGINE=InnoDB COMMENT='Профиль гида (1:1 с app_user)';
+
+CREATE TABLE tourist (
+  id              INT AUTO_INCREMENT PRIMARY KEY,
+  user_id         INT NOT NULL,
+  emergency_phone VARCHAR(20) NULL,
+  deleted_at      DATETIME NULL,
+  CONSTRAINT uq_tourist_user UNIQUE (user_id),
+  CONSTRAINT fk_tourist_user FOREIGN KEY (user_id) REFERENCES app_user(id) ON DELETE CASCADE
+) ENGINE=InnoDB COMMENT='Профиль туриста (1:1 с app_user)';
+
+-- ---------------------------------------------------------------- Маршруты, реки, снаряжение
+CREATE TABLE route (
+  id           INT AUTO_INCREMENT PRIMARY KEY,
+  name         VARCHAR(255) NOT NULL,
+  type         ENUM('Линейный','Радиальный','Кольцевой') NOT NULL,
+  difficulty   ENUM('Низкая','Средняя','Высокая','Очень высокая') NOT NULL,
+  length_km    DECIMAL(6,2) NOT NULL,
+  is_published TINYINT(1) NOT NULL DEFAULT 1,
+  created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  deleted_at   DATETIME NULL,
+  CONSTRAINT ck_route_length CHECK (length_km > 0),
+  INDEX ix_route_name (name),
+  INDEX ix_route_difficulty (difficulty),
+  INDEX ix_route_pub (is_published, deleted_at)
+) ENGINE=InnoDB COMMENT='Маршруты';
+
+CREATE TABLE route_river (
+  route_id INT NOT NULL,
+  river_id INT NOT NULL,
+  PRIMARY KEY (route_id, river_id),
+  CONSTRAINT fk_rr_route FOREIGN KEY (route_id) REFERENCES route(id) ON DELETE CASCADE,
+  CONSTRAINT fk_rr_river FOREIGN KEY (river_id) REFERENCES river(id) ON DELETE RESTRICT,
+  INDEX ix_rr_river (river_id)
+) ENGINE=InnoDB COMMENT='M:N маршрут — река';
+
+CREATE TABLE equipment (
+  id          INT AUTO_INCREMENT PRIMARY KEY,
+  name        VARCHAR(100) NOT NULL,
+  category_id INT NOT NULL,
+  deleted_at  DATETIME NULL,
+  CONSTRAINT fk_equipment_cat FOREIGN KEY (category_id) REFERENCES equipment_category(id) ON DELETE RESTRICT,
+  INDEX ix_equipment_cat (category_id),
+  INDEX ix_equipment_name (name)
+) ENGINE=InnoDB COMMENT='Снаряжение';
+
+-- ---------------------------------------------------------------- Туры и бронирования
+CREATE TABLE tour (
+  id           INT AUTO_INCREMENT PRIMARY KEY,
+  name         VARCHAR(100) NOT NULL,
+  status       ENUM('Новый','В работе','Завершён','Отменён') NOT NULL DEFAULT 'Новый',
+  is_published TINYINT(1) NOT NULL DEFAULT 0,
+  total_seats  INT NOT NULL,
+  start_date   DATE NOT NULL,
+  end_date     DATE NOT NULL,
+  route_id     INT NOT NULL,
+  guide_id     INT NOT NULL,
+  created_by   INT NULL,
+  created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  deleted_at   DATETIME NULL,
+  CONSTRAINT fk_tour_route FOREIGN KEY (route_id) REFERENCES route(id) ON DELETE RESTRICT,
+  CONSTRAINT fk_tour_guide FOREIGN KEY (guide_id) REFERENCES guide(id) ON DELETE RESTRICT,
+  CONSTRAINT fk_tour_creator FOREIGN KEY (created_by) REFERENCES app_user(id) ON DELETE SET NULL,
+  CONSTRAINT ck_tour_seats CHECK (total_seats > 0),
+  CONSTRAINT ck_tour_dates CHECK (end_date >= start_date),
+  CONSTRAINT ck_tour_publish CHECK (NOT (is_published = 1 AND status = 'Отменён')),
+  INDEX ix_tour_name (name),
+  INDEX ix_tour_status (status),
+  INDEX ix_tour_start (start_date),
+  INDEX ix_tour_route (route_id),
+  INDEX ix_tour_guide (guide_id),
+  INDEX ix_tour_list (deleted_at, is_published, status, start_date)
+) ENGINE=InnoDB COMMENT='Туры';
+
+CREATE TABLE tour_equipment (
+  tour_id      INT NOT NULL,
+  equipment_id INT NOT NULL,
+  quantity     SMALLINT NOT NULL DEFAULT 1,
+  PRIMARY KEY (tour_id, equipment_id),
+  CONSTRAINT fk_te_tour FOREIGN KEY (tour_id) REFERENCES tour(id) ON DELETE CASCADE,
+  CONSTRAINT fk_te_equipment FOREIGN KEY (equipment_id) REFERENCES equipment(id) ON DELETE RESTRICT,
+  CONSTRAINT ck_te_qty CHECK (quantity > 0),
+  INDEX ix_te_equipment (equipment_id)
+) ENGINE=InnoDB COMMENT='M:N тур — снаряжение';
+
+CREATE TABLE booking (
+  id           INT AUTO_INCREMENT PRIMARY KEY,
+  booking_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  status       ENUM('Новый','В работе','Завершён','Отменён') NOT NULL DEFAULT 'Новый',
+  people_count INT NOT NULL,
+  tour_id      INT NOT NULL,
+  tourist_id   INT NOT NULL,
+  created_by   INT NULL,
+  updated_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  deleted_at   DATETIME NULL,
+  CONSTRAINT fk_booking_tour FOREIGN KEY (tour_id) REFERENCES tour(id) ON DELETE RESTRICT,
+  CONSTRAINT fk_booking_tourist FOREIGN KEY (tourist_id) REFERENCES tourist(id) ON DELETE RESTRICT,
+  CONSTRAINT fk_booking_creator FOREIGN KEY (created_by) REFERENCES app_user(id) ON DELETE SET NULL,
+  CONSTRAINT ck_booking_people CHECK (people_count > 0),
+  INDEX ix_booking_tour (tour_id, status),
+  INDEX ix_booking_tourist (tourist_id, booking_date),
+  INDEX ix_booking_date (booking_date),
+  INDEX ix_booking_status (status)
+) ENGINE=InnoDB COMMENT='Бронирования';
+
+CREATE TABLE review (
+  id            INT AUTO_INCREMENT PRIMARY KEY,
+  booking_id    INT NOT NULL,
+  rating        TINYINT NOT NULL,
+  comment       TEXT NOT NULL,
+  review_date   DATE NOT NULL,
+  status        ENUM('Новый','В работе','Завершён') NOT NULL DEFAULT 'Новый' COMMENT 'модерация',
+  is_published  TINYINT(1) NOT NULL DEFAULT 0,
+  reject_reason VARCHAR(255) NULL,
+  moderated_by  INT NULL,
+  created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  deleted_at    DATETIME NULL,
+  CONSTRAINT uq_review_booking UNIQUE (booking_id),
+  CONSTRAINT fk_review_booking FOREIGN KEY (booking_id) REFERENCES booking(id) ON DELETE CASCADE,
+  CONSTRAINT fk_review_moderator FOREIGN KEY (moderated_by) REFERENCES app_user(id) ON DELETE SET NULL,
+  CONSTRAINT ck_review_rating CHECK (rating BETWEEN 1 AND 5),
+  CONSTRAINT ck_review_publish CHECK (is_published = 0 OR status = 'Завершён'),
+  INDEX ix_review_status (status, is_published),
+  INDEX ix_review_date (review_date)
+) ENGINE=InnoDB COMMENT='Отзывы (тур и гид определяются через booking)';
+
+-- ---------------------------------------------------------------- Фото и точки маршрутов (миграция 005)
+CREATE TABLE guide_photo (
+  guide_id   INT PRIMARY KEY,
+  mime       VARCHAR(30)  NOT NULL DEFAULT 'image/jpeg',
+  data       MEDIUMBLOB   NOT NULL,
+  size_bytes INT          NOT NULL,
+  updated_by INT          NULL,
+  updated_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  CONSTRAINT fk_gphoto_guide FOREIGN KEY (guide_id) REFERENCES guide(id) ON DELETE CASCADE,
+  CONSTRAINT fk_gphoto_user FOREIGN KEY (updated_by) REFERENCES app_user(id) ON DELETE SET NULL,
+  CONSTRAINT ck_gphoto_size CHECK (size_bytes > 0)
+) ENGINE=InnoDB COMMENT='Фото гида (1:0..1)';
+CREATE TABLE tour_photo (
+  tour_id    INT PRIMARY KEY,
+  mime       VARCHAR(30)  NOT NULL DEFAULT 'image/jpeg',
+  data       MEDIUMBLOB   NOT NULL,
+  size_bytes INT          NOT NULL,
+  updated_by INT          NULL,
+  updated_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  CONSTRAINT fk_tphoto_tour FOREIGN KEY (tour_id) REFERENCES tour(id) ON DELETE CASCADE,
+  CONSTRAINT fk_tphoto_user FOREIGN KEY (updated_by) REFERENCES app_user(id) ON DELETE SET NULL,
+  CONSTRAINT ck_tphoto_size CHECK (size_bytes > 0)
+) ENGINE=InnoDB COMMENT='Фото тура / экскурсии (1:0..1)';
+CREATE TABLE route_point (
+  id       INT AUTO_INCREMENT PRIMARY KEY,
+  route_id INT NOT NULL,
+  seq      SMALLINT NOT NULL COMMENT 'порядок точки на маршруте (1, 2, 3 …)',
+  title    VARCHAR(100) NOT NULL DEFAULT '',
+  lat      DECIMAL(9,6) NOT NULL,
+  lon      DECIMAL(9,6) NOT NULL,
+  CONSTRAINT uq_route_point_seq UNIQUE (route_id, seq),
+  CONSTRAINT fk_rp_route FOREIGN KEY (route_id) REFERENCES route(id) ON DELETE CASCADE,
+  CONSTRAINT ck_rp_lat CHECK (lat BETWEEN -90 AND 90),
+  CONSTRAINT ck_rp_lon CHECK (lon BETWEEN -180 AND 180)
+) ENGINE=InnoDB COMMENT='Точки маршрута: по ним строится карта и берётся погода';
+
+-- ---------------------------------------------------------------- Гости (аналитика просмотров)
+CREATE TABLE guest (
+  id         INT AUTO_INCREMENT PRIMARY KEY,
+  visit_date DATETIME NOT NULL,
+  INDEX ix_guest_visit (visit_date)
+) ENGINE=InnoDB COMMENT='Визиты гостей';
+
+CREATE TABLE guest_tour_view (
+  guest_id INT NOT NULL,
+  tour_id  INT NOT NULL,
+  PRIMARY KEY (guest_id, tour_id),
+  CONSTRAINT fk_gtv_guest FOREIGN KEY (guest_id) REFERENCES guest(id) ON DELETE CASCADE,
+  CONSTRAINT fk_gtv_tour FOREIGN KEY (tour_id) REFERENCES tour(id) ON DELETE CASCADE,
+  INDEX ix_gtv_tour (tour_id)
+) ENGINE=InnoDB COMMENT='M:N гость — тур';
+
+CREATE TABLE guest_guide_view (
+  guest_id INT NOT NULL,
+  guide_id INT NOT NULL,
+  PRIMARY KEY (guest_id, guide_id),
+  CONSTRAINT fk_ggv_guest FOREIGN KEY (guest_id) REFERENCES guest(id) ON DELETE CASCADE,
+  CONSTRAINT fk_ggv_guide FOREIGN KEY (guide_id) REFERENCES guide(id) ON DELETE CASCADE,
+  INDEX ix_ggv_guide (guide_id)
+) ENGINE=InnoDB COMMENT='M:N гость — гид';
+
+-- ---------------------------------------------------------------- Импорт, уведомления, аудит, фильтры, настройки
+CREATE TABLE import_job (
+  id          INT AUTO_INCREMENT PRIMARY KEY,
+  user_id     INT NULL,
+  entity      VARCHAR(30) NOT NULL,
+  file_format ENUM('csv','xlsx','json') NOT NULL,
+  filename    VARCHAR(255) NOT NULL,
+  status      ENUM('Новый','В работе','Завершён','Отменён') NOT NULL DEFAULT 'Новый',
+  total_rows  INT NOT NULL DEFAULT 0,
+  ok_rows     INT NOT NULL DEFAULT 0,
+  error_rows  INT NOT NULL DEFAULT 0,
+  error_text  TEXT NULL,
+  created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  finished_at DATETIME NULL,
+  CONSTRAINT fk_import_user FOREIGN KEY (user_id) REFERENCES app_user(id) ON DELETE SET NULL,
+  CONSTRAINT ck_import_rows CHECK (ok_rows + error_rows <= total_rows),
+  INDEX ix_import_status (status),
+  INDEX ix_import_created (created_at)
+) ENGINE=InnoDB COMMENT='Задания импорта';
+
+CREATE TABLE notification (
+  id         BIGINT AUTO_INCREMENT PRIMARY KEY,
+  user_id    INT NOT NULL,
+  type       ENUM('booking','tour','review','system','import','api') NOT NULL,
+  title      VARCHAR(150) NOT NULL,
+  body       VARCHAR(500) NOT NULL DEFAULT '',
+  is_read    TINYINT(1) NOT NULL DEFAULT 0,
+  shown      TINYINT(1) NOT NULL DEFAULT 0 COMMENT 'уже показано всплывающим окном',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT fk_notif_user FOREIGN KEY (user_id) REFERENCES app_user(id) ON DELETE CASCADE,
+  INDEX ix_notif_user (user_id, is_read, shown),
+  INDEX ix_notif_created (created_at)
+) ENGINE=InnoDB COMMENT='Журнал уведомлений';
+
+CREATE TABLE notification_setting (
+  user_id INT NOT NULL,
+  type    ENUM('booking','tour','review','system','import','api') NOT NULL,
+  popup   TINYINT(1) NOT NULL DEFAULT 1 COMMENT 'всплывающее (toast)',
+  os_notify TINYINT(1) NOT NULL DEFAULT 0 COMMENT 'системное (трей ОС)',
+  PRIMARY KEY (user_id, type),
+  CONSTRAINT fk_ns_user FOREIGN KEY (user_id) REFERENCES app_user(id) ON DELETE CASCADE
+) ENGINE=InnoDB COMMENT='Настройки типов уведомлений';
+
+CREATE TABLE audit_log (
+  id         BIGINT AUTO_INCREMENT PRIMARY KEY,
+  user_id    INT NULL,
+  user_login VARCHAR(50) NOT NULL COMMENT 'снимок логина (на случай удаления пользователя)',
+  action     ENUM('create','update','delete','restore','purge','login','logout','login_failed','export','import','state','admin','publish') NOT NULL,
+  entity     VARCHAR(30) NOT NULL,
+  entity_id  INT NULL,
+  old_data   JSON NULL,
+  new_data   JSON NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT fk_audit_user FOREIGN KEY (user_id) REFERENCES app_user(id) ON DELETE SET NULL,
+  INDEX ix_audit_created (created_at),
+  INDEX ix_audit_user (user_id, created_at),
+  INDEX ix_audit_entity (entity, entity_id),
+  INDEX ix_audit_action (action)
+) ENGINE=InnoDB COMMENT='Журнал аудита: кто, что и когда изменил';
+
+CREATE TABLE saved_filter (
+  id          INT AUTO_INCREMENT PRIMARY KEY,
+  user_id     INT NOT NULL,
+  entity      VARCHAR(30) NOT NULL,
+  name        VARCHAR(80) NOT NULL,
+  filter_json JSON NOT NULL,
+  created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uq_saved_filter UNIQUE (user_id, entity, name),
+  CONSTRAINT fk_sf_user FOREIGN KEY (user_id) REFERENCES app_user(id) ON DELETE CASCADE
+) ENGINE=InnoDB COMMENT='Сохранённые фильтры пользователя';
+
+CREATE TABLE app_setting (
+  `key`      VARCHAR(60) PRIMARY KEY,
+  value      TEXT NOT NULL,
+  is_secret  TINYINT(1) NOT NULL DEFAULT 0,
+  updated_by INT NULL,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  CONSTRAINT fk_setting_user FOREIGN KEY (updated_by) REFERENCES app_user(id) ON DELETE SET NULL
+) ENGINE=InnoDB COMMENT='Настройки приложения';
+
+-- ---------------------------------------------------------------- Внешние API и кеш
+CREATE TABLE api_source (
+  id               INT AUTO_INCREMENT PRIMARY KEY,
+  code             VARCHAR(30) NOT NULL,
+  title            VARCHAR(100) NOT NULL,
+  base_url         VARCHAR(255) NOT NULL,
+  auth_type        ENUM('none','api_key','oauth2') NOT NULL DEFAULT 'api_key',
+  api_key_param    VARCHAR(40) NOT NULL DEFAULT 'appid' COMMENT 'имя параметра/заголовка с ключом',
+  oauth_token_url  VARCHAR(255) NULL,
+  client_id        VARCHAR(100) NULL,
+  secret_enc       TEXT NULL COMMENT 'ключ / client_secret, зашифрован Fernet',
+  timeout_s        SMALLINT NOT NULL DEFAULT 10,
+  max_retries      TINYINT NOT NULL DEFAULT 2,
+  rate_limit_per_min SMALLINT NOT NULL DEFAULT 60,
+  cache_ttl_s      INT NOT NULL DEFAULT 3600,
+  sync_every_min   INT NOT NULL DEFAULT 0 COMMENT '0 — только вручную',
+  enabled          TINYINT(1) NOT NULL DEFAULT 1,
+  last_sync_at     DATETIME NULL,
+  last_status      VARCHAR(100) NULL,
+  CONSTRAINT uq_api_code UNIQUE (code),
+  CONSTRAINT ck_api_timeout CHECK (timeout_s BETWEEN 1 AND 120),
+  CONSTRAINT ck_api_retries CHECK (max_retries BETWEEN 0 AND 10),
+  CONSTRAINT ck_api_ttl CHECK (cache_ttl_s > 0)
+) ENGINE=InnoDB COMMENT='Внешние API (OpenWeather, гидропосты, 2GIS)';
+
+CREATE TABLE api_cache (
+  id           BIGINT AUTO_INCREMENT PRIMARY KEY,
+  source_id    INT NOT NULL,
+  cache_key    VARCHAR(200) NOT NULL,
+  payload      MEDIUMTEXT NOT NULL,
+  status       ENUM('ok','stale','error') NOT NULL DEFAULT 'ok',
+  http_status  SMALLINT NULL,
+  size_bytes   INT NOT NULL DEFAULT 0,
+  ttl_seconds  INT NOT NULL,
+  fetched_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  expires_at   DATETIME NOT NULL,
+  CONSTRAINT uq_cache_key UNIQUE (source_id, cache_key),
+  CONSTRAINT fk_cache_source FOREIGN KEY (source_id) REFERENCES api_source(id) ON DELETE CASCADE,
+  CONSTRAINT ck_cache_ttl CHECK (ttl_seconds > 0),
+  INDEX ix_cache_expires (expires_at),
+  INDEX ix_cache_status (status)
+) ENGINE=InnoDB COMMENT='Кеш ответов API с TTL';
+
+CREATE TABLE api_request_log (
+  id          BIGINT AUTO_INCREMENT PRIMARY KEY,
+  source_id   INT NULL,
+  url         VARCHAR(500) NOT NULL,
+  status_code SMALLINT NULL,
+  duration_ms INT NULL,
+  attempt     TINYINT NOT NULL DEFAULT 1,
+  error       VARCHAR(300) NULL,
+  created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT fk_arl_source FOREIGN KEY (source_id) REFERENCES api_source(id) ON DELETE SET NULL,
+  INDEX ix_arl_created (created_at),
+  INDEX ix_arl_source (source_id, created_at)
+) ENGINE=InnoDB COMMENT='Журнал запросов к API';
+
+CREATE TABLE import_mapping (
+  id           INT AUTO_INCREMENT PRIMARY KEY,
+  user_id      INT NOT NULL,
+  entity       VARCHAR(30) NOT NULL,
+  name         VARCHAR(80) NOT NULL,
+  mapping_json JSON NOT NULL,
+  created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uq_import_mapping UNIQUE (user_id, entity, name),
+  CONSTRAINT fk_im_user FOREIGN KEY (user_id) REFERENCES app_user(id) ON DELETE CASCADE
+) ENGINE=InnoDB COMMENT='Сохранённые сопоставления колонок импорта';
+
+CREATE TABLE schema_migration (
+  version    INT PRIMARY KEY,
+  name       VARCHAR(100) NOT NULL,
+  applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB COMMENT='Применённые миграции (см. db/migrations)';
+
+-- ---------------------------------------------------------------- Триггеры допустимых переходов состояний
+DELIMITER $$
+
+CREATE TRIGGER trg_tour_state BEFORE UPDATE ON tour FOR EACH ROW
+BEGIN
+  IF NEW.status <> OLD.status AND NOT (
+       (OLD.status = 'Новый'    AND NEW.status IN ('В работе','Отменён')) OR
+       (OLD.status = 'В работе' AND NEW.status IN ('Завершён','Отменён'))) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Недопустимый переход состояния тура';
+  END IF;
+END$$
+
+CREATE TRIGGER trg_booking_state BEFORE UPDATE ON booking FOR EACH ROW
+BEGIN
+  IF NEW.status <> OLD.status AND NOT (
+       (OLD.status = 'Новый'    AND NEW.status IN ('В работе','Отменён')) OR
+       (OLD.status = 'В работе' AND NEW.status IN ('Завершён','Отменён'))) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Недопустимый переход состояния бронирования';
+  END IF;
+END$$
+
+CREATE TRIGGER trg_review_state BEFORE UPDATE ON review FOR EACH ROW
+BEGIN
+  IF NEW.status <> OLD.status AND NOT (
+       (OLD.status = 'Новый'    AND NEW.status = 'В работе') OR
+       (OLD.status = 'В работе' AND NEW.status = 'Завершён')) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Недопустимый переход состояния отзыва';
+  END IF;
+END$$
+
+CREATE TRIGGER trg_import_state BEFORE UPDATE ON import_job FOR EACH ROW
+BEGIN
+  IF NEW.status <> OLD.status AND NOT (
+       (OLD.status = 'Новый'    AND NEW.status IN ('В работе','Отменён')) OR
+       (OLD.status = 'В работе' AND NEW.status IN ('Завершён','Отменён'))) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Недопустимый переход состояния импорта';
+  END IF;
+END$$
+
+-- (миграция 002) журнал аудита нельзя менять и удалять
+CREATE TRIGGER trg_audit_no_update BEFORE UPDATE ON audit_log FOR EACH ROW
+BEGIN
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Журнал аудита нельзя изменять';
+END$$
+
+CREATE TRIGGER trg_audit_no_delete BEFORE DELETE ON audit_log FOR EACH ROW
+BEGIN
+  IF @nu_audit_purge IS NULL THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Журнал аудита нельзя удалять';
+  END IF;
+END$$
+
+DELIMITER ;
