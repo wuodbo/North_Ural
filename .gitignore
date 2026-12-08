@@ -1,0 +1,16 @@
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+.DS_Store
+config.ini
+secret.key
+logs/
+exports/
+*.log
+.pytest_cache/
+backups/
+build/
+dist/
+*.spec.bak
+cache/

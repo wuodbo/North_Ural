@@ -1,0 +1,10 @@
+PySide6>=6.6
+PyMySQL>=1.1
+bcrypt>=4.0
+pyotp>=2.9
+qrcode[pil]>=7.4
+cryptography>=42
+requests>=2.31
+openpyxl>=3.1
+reportlab>=4.0
+Pillow>=10.0
